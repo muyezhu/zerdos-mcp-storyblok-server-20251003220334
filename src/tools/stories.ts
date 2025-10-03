@@ -27,13 +27,17 @@ export function registerStoryTools(server: McpServer) {
       include_content: z.boolean().optional().describe("Force content inclusion in results (Storyblok's 'resolve_relations' and 'resolve_links' might be relevant if 'content' is not directly returned for list views without it, or if it means fetching full story objects)."),
       content_status: z.enum(["draft", "published", "both"]).optional().describe("Fetch draft, published, or both versions of stories (maps to Storyblok's 'version' parameter: 'draft' or 'published'. 'both' will require two API calls)."),
       deep_filter: z.record(z.string()).optional().describe("Client-side filter on story content. Provide key-value pairs. Supports dot notation for nested fields, e.g., {'content.field_name': 'value'}."),
-      validate_schema: z.string().optional().describe("Component name to validate stories against. Results added to each story or a separate metadata field.")
+      validate_schema: z.string().optional().describe("Component name to validate stories against. Results added to each story or a separate metadata field."),
+      fields: z.array(z.string()).optional().describe("Specific fields to include in the response (e.g., ['id', 'name', 'slug', 'content.component']). Supports nested fields with dot notation."),
+      summary_mode: z.boolean().optional().default(false).describe("Return condensed story information with key fields only")
     },
     async (params: StoryFilterParams & {
       include_content?: boolean;
       content_status?: "draft" | "published" | "both";
       deep_filter?: Record<string, string>;
       validate_schema?: string;
+      fields?: string[];
+      summary_mode?: boolean;
     }) => {
       try {
         // Helper function to access nested properties
@@ -107,6 +111,47 @@ export function registerStoryTools(server: McpServer) {
         let stories = fetchedData.stories || [];
         let responseMetadata: Record<string, any> = {};
 
+        // Helper function to filter fields from an object
+        const filterObjectFields = (obj: any, fieldsToInclude: string[]): any => {
+          if (!fieldsToInclude || fieldsToInclude.length === 0) return obj;
+          
+          const result: any = {};
+          
+          for (const field of fieldsToInclude) {
+            if (field.includes('.')) {
+              // Handle nested fields like 'content.component'
+              const parts = field.split('.');
+              let current = obj;
+              let currentResult = result;
+              
+              for (let i = 0; i < parts.length - 1; i++) {
+                const part = parts[i];
+                if (current && typeof current === 'object' && part in current) {
+                  current = current[part];
+                  if (!(part in currentResult)) {
+                    currentResult[part] = {};
+                  }
+                  currentResult = currentResult[part];
+                } else {
+                  break;
+                }
+              }
+              
+              const lastPart = parts[parts.length - 1];
+              if (current && typeof current === 'object' && lastPart in current) {
+                currentResult[lastPart] = current[lastPart];
+              }
+            } else {
+              // Handle top-level fields
+              if (obj && typeof obj === 'object' && field in obj) {
+                result[field] = obj[field];
+              }
+            }
+          }
+          
+          return result;
+        };
+
         // Apply deep_filter
         if (params.deep_filter && Object.keys(params.deep_filter).length > 0) {
           stories = stories.filter((story: any) => {
@@ -161,7 +206,36 @@ export function registerStoryTools(server: McpServer) {
           }
         }
 
-        const finalResponseData = { responseMetadata: responseMetadata, stories_count: stories.length, stories: stories };
+        // Apply field filtering or summary mode
+        if (params.summary_mode) {
+          stories = stories.map((story: any) => ({
+            id: story.id,
+            name: story.name,
+            slug: story.slug,
+            full_slug: story.full_slug,
+            component: story.content?.component,
+            published: !!story.published_at,
+            created_at: story.created_at,
+            updated_at: story.updated_at,
+            ...(story.validation && { validation: story.validation }) // Include validation if present
+          }));
+        } else if (params.fields && params.fields.length > 0) {
+          stories = stories.map((story: any) => {
+            const filtered = filterObjectFields(story, params.fields!);
+            // Preserve validation results if they exist and weren't explicitly requested
+            if (story.validation && !params.fields!.includes('validation')) {
+              filtered.validation = story.validation;
+            }
+            return filtered;
+          });
+        }
+
+        const finalResponseData = { 
+          responseMetadata: responseMetadata, 
+          stories_count: stories.length, 
+          stories: stories,
+          response_mode: params.summary_mode ? "summary" : params.fields ? "filtered_fields" : "full"
+        };
 
         return {
           content: [
@@ -1128,6 +1202,283 @@ export function registerStoryTools(server: McpServer) {
           }, null, 2)
         }]
       };
+    }
+  );
+
+  // Tool: fetch-stories-by-component
+  server.tool(
+    "fetch-stories-by-component",
+    "Fetches all stories that use a specific component, with enhanced filtering capabilities",
+    {
+      component_name: z.string().describe("The name of the component to search for (e.g., 'Redirect', 'article')"),
+      content_status: z.enum(["draft", "published", "both"]).optional().default("draft").describe("Fetch draft, published, or both versions of stories"),
+      page: z.number().optional().describe("Page number for pagination (default: 1)"),
+      per_page: z.number().optional().describe("Number of stories per page (default: 25, max: 100)"),
+      starts_with: z.string().optional().describe("Filter by story slug starting with this value"),
+      search_term: z.string().optional().describe("Search term to filter stories"),
+      fields: z.array(z.string()).optional().describe("Specific fields to include in the response (e.g., ['id', 'name', 'slug', 'content.component'])"),
+      summary_mode: z.boolean().optional().default(false).describe("Return condensed story information")
+    },
+    async (params) => {
+      try {
+        const { component_name, content_status = "draft", fields, summary_mode, ...filterParams } = params;
+
+        // Helper function to filter fields from an object
+        const filterObjectFields = (obj: any, fieldsToInclude: string[]): any => {
+          if (!fieldsToInclude || fieldsToInclude.length === 0) return obj;
+          
+          const result: any = {};
+          
+          for (const field of fieldsToInclude) {
+            if (field.includes('.')) {
+              // Handle nested fields like 'content.component'
+              const parts = field.split('.');
+              let current = obj;
+              let currentResult = result;
+              
+              for (let i = 0; i < parts.length - 1; i++) {
+                const part = parts[i];
+                if (current && typeof current === 'object' && part in current) {
+                  current = current[part];
+                  if (!(part in currentResult)) {
+                    currentResult[part] = {};
+                  }
+                  currentResult = currentResult[part];
+                } else {
+                  break;
+                }
+              }
+              
+              const lastPart = parts[parts.length - 1];
+              if (current && typeof current === 'object' && lastPart in current) {
+                currentResult[lastPart] = current[lastPart];
+              }
+            } else {
+              // Handle top-level fields
+              if (obj && typeof obj === 'object' && field in obj) {
+                result[field] = obj[field];
+              }
+            }
+          }
+          
+          return result;
+        };
+
+        const fetchStoriesForVersion = async (version?: "draft" | "published") => {
+          const endpointPath = '/stories';
+          const urlParams = createPaginationParams(filterParams.page, filterParams.per_page);
+          addOptionalParams(urlParams, {
+            starts_with: filterParams.starts_with,
+            search_term: filterParams.search_term,
+            version: version,
+            with_content: "1" // Always fetch content to filter by component
+          });
+
+          const fullUrl = `${buildManagementUrl(endpointPath)}?${urlParams}`;
+          const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+          return handleApiResponse(response, fullUrl);
+        };
+
+        let allStories: any[] = [];
+        
+        if (content_status === "both") {
+          const [draftResponse, publishedResponse] = await Promise.all([
+            fetchStoriesForVersion("draft"),
+            fetchStoriesForVersion("published")
+          ]);
+          
+          // Merge and deduplicate stories
+          const storiesMap = new Map();
+          (publishedResponse.stories || []).forEach((story: any) => storiesMap.set(story.id, story));
+          (draftResponse.stories || []).forEach((story: any) => storiesMap.set(story.id, story));
+          allStories = Array.from(storiesMap.values());
+        } else {
+          const response = await fetchStoriesForVersion(content_status);
+          allStories = response.stories || [];
+        }
+
+        // Filter stories by component
+        const componentStories = allStories.filter((story: any) => {
+          return story.content?.component === component_name;
+        });
+
+        // Apply field filtering or summary mode
+        let processedStories = componentStories;
+        
+        if (summary_mode) {
+          processedStories = componentStories.map((story: any) => ({
+            id: story.id,
+            name: story.name,
+            slug: story.slug,
+            full_slug: story.full_slug,
+            component: story.content?.component,
+            published: !!story.published_at,
+            created_at: story.created_at,
+            updated_at: story.updated_at
+          }));
+        } else if (fields && fields.length > 0) {
+          processedStories = componentStories.map((story: any) => 
+            filterObjectFields(story, fields)
+          );
+        }
+
+        const response = {
+          component_name,
+          content_status,
+          total_stories: processedStories.length,
+          stories: processedStories
+        };
+
+        // Add metadata about the search
+        const metadata = {
+          search_completed: new Date().toISOString(),
+          filters_applied: {
+            component_name,
+            content_status,
+            ...(filterParams.starts_with && { starts_with: filterParams.starts_with }),
+            ...(filterParams.search_term && { search_term: filterParams.search_term })
+          },
+          response_mode: summary_mode ? "summary" : fields ? "filtered_fields" : "full"
+        };
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ...response, metadata }, null, 2)
+            }
+          ]
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Error: ${error instanceof Error ? error.message : String(error)}`
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  // Tool: get-component-usage
+  server.tool(
+    "get-component-usage",
+    "Shows which stories use a specific component and provides usage statistics",
+    {
+      component_name: z.string().describe("The name of the component to analyze usage for"),
+      include_story_details: z.boolean().optional().default(false).describe("Include full story details in the response"),
+      group_by_folder: z.boolean().optional().default(false).describe("Group results by parent folder")
+    },
+    async ({ component_name, include_story_details = false, group_by_folder = false }) => {
+      try {
+        // Fetch all stories with content
+        const endpointPath = '/stories';
+        const urlParams = new URLSearchParams({
+          per_page: "100", // Max per page
+          with_content: "1"
+        });
+
+        let allStories: any[] = [];
+        let page = 1;
+        let hasMore = true;
+
+        // Paginate through all stories
+        while (hasMore) {
+          urlParams.set('page', page.toString());
+          const fullUrl = `${buildManagementUrl(endpointPath)}?${urlParams}`;
+          const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+          const data = await handleApiResponse(response, fullUrl);
+          
+          if (data.stories && data.stories.length > 0) {
+            allStories.push(...data.stories);
+            page++;
+            // Check if we've reached the last page
+            hasMore = data.stories.length === 100;
+          } else {
+            hasMore = false;
+          }
+        }
+
+        // Filter stories using the component
+        const storiesUsingComponent = allStories.filter((story: any) => 
+          story.content?.component === component_name
+        );
+
+        // Prepare the response
+        let usage: any = {
+          component_name,
+          total_usage_count: storiesUsingComponent.length,
+          total_stories_scanned: allStories.length
+        };
+
+        if (group_by_folder) {
+          // Group by parent folder
+          const folderGroups: Record<string, any[]> = {};
+          
+          storiesUsingComponent.forEach((story: any) => {
+            const folderPath = story.full_slug.split('/').slice(0, -1).join('/') || '/';
+            if (!folderGroups[folderPath]) {
+              folderGroups[folderPath] = [];
+            }
+            
+            if (include_story_details) {
+              folderGroups[folderPath].push(story);
+            } else {
+              folderGroups[folderPath].push({
+                id: story.id,
+                name: story.name,
+                slug: story.slug,
+                full_slug: story.full_slug
+              });
+            }
+          });
+
+          usage.usage_by_folder = folderGroups;
+        } else {
+          // Simple list
+          if (include_story_details) {
+            usage.stories = storiesUsingComponent;
+          } else {
+            usage.stories = storiesUsingComponent.map((story: any) => ({
+              id: story.id,
+              name: story.name,
+              slug: story.slug,
+              full_slug: story.full_slug,
+              parent_id: story.parent_id,
+              published: !!story.published_at
+            }));
+          }
+        }
+
+        // Add usage statistics
+        usage.statistics = {
+          usage_percentage: ((storiesUsingComponent.length / allStories.length) * 100).toFixed(2) + '%',
+          published_count: storiesUsingComponent.filter((s: any) => s.published_at).length,
+          draft_only_count: storiesUsingComponent.filter((s: any) => !s.published_at).length
+        };
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(usage, null, 2)
+            }
+          ]
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Error: ${error instanceof Error ? error.message : String(error)}`
+            }
+          ]
+        };
+      }
     }
   );
 }

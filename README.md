@@ -76,13 +76,19 @@ yarn tsc --noEmit
 - `ping`: Server health check
 
 ### Content Management
-- `fetch-stories`: List stories with filtering
+- `fetch-stories`: List stories with filtering, field selection, and summary mode
+- `fetch-stories-by-component`: Find all stories using a specific component type
+- `get-component-usage`: Analyze component usage across all stories
 - `get-story`: Get specific story by ID/slug
 - `create-story`: Create new stories
 - `update-story`: Update existing stories
 - `delete-story`: Delete stories
 - `publish-story` / `unpublish-story`: Publishing controls
 - `get-story-versions` / `restore-story`: Version management
+- `bulk-publish-stories`: Publish multiple stories at once
+- `bulk-delete-stories`: Delete multiple stories at once
+- `bulk-update-stories`: Update multiple stories in batch
+- `bulk-create-stories`: Create multiple stories at once
 
 ### Tag Management
 - `fetch-tags`: List all tags
@@ -114,12 +120,73 @@ yarn tsc --noEmit
 
 ### Content Discovery
 - `search-stories`: Advanced content search
+- `search-content`: Deep content search with field-specific searches and content type filtering
 - `get-story-by-slug`: Get content by slug
 
 ### Space Management
 - `get-space`: Get space information
 - `fetch-folders`: List content folders
 - `fetch-datasources`: List datasources
+
+## Enhanced Features
+
+### 1. Smart Content Type Filtering
+
+The `fetch-stories-by-component` tool makes it easy to find all stories using a specific component:
+
+```typescript
+// Find all Redirect stories
+{
+  component_name: "Redirect",
+  content_status: "draft",
+  summary_mode: true
+}
+```
+
+### 2. Response Size Management
+
+Both `fetch-stories` and `fetch-stories-by-component` support field filtering and summary modes:
+
+```typescript
+// Get only specific fields
+{
+  fields: ["id", "name", "slug", "content.source_url"],
+  content_status: "draft"
+}
+
+// Or use summary mode for condensed results
+{
+  summary_mode: true
+}
+```
+
+### 3. Deep Content Search
+
+The `search-content` tool provides powerful search capabilities:
+
+```typescript
+// Search within specific fields of specific content types
+{
+  query: "redirect",
+  content_types: ["Redirect", "article"],
+  fields: ["content.source_url", "content.destination_url"],
+  deep_content_search: true,
+  include_metadata: true
+}
+```
+
+### 4. Component Usage Analysis
+
+The `get-component-usage` tool helps understand how components are used:
+
+```typescript
+// Analyze component usage with folder grouping
+{
+  component_name: "article",
+  group_by_folder: true,
+  include_story_details: false
+}
+```
 
 ## Best Practices Implemented
 
@@ -129,6 +196,8 @@ yarn tsc --noEmit
 - **Code Reuse**: Shared utilities for common operations
 - **Documentation**: Comprehensive inline documentation
 - **Configuration Management**: Centralized environment variable handling
+- **Performance Optimization**: Field filtering and summary modes to reduce response sizes
+- **Flexible Search**: Multiple search strategies for different use cases
 
 ## API Coverage
 
