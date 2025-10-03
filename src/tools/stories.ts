@@ -1,14 +1,21 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { 
-  handleApiResponse, 
-  getManagementHeaders, 
+import {
+  handleApiResponse,
+  getManagementHeaders,
   buildManagementUrl,
   createPaginationParams,
   addOptionalParams
 } from '../utils/api';
 import type { StoryFilterParams } from '../types/index';
 import { getComponentSchemaByName } from '../tools/components';
+import {
+  determinePagination,
+  encodeCursor,
+  getValueByPath,
+  storyUsesComponent,
+  transformStoryForResponse
+} from '../utils/story';
 
 export function registerStoryTools(server: McpServer) {
   // Fetch stories with filtering
@@ -27,50 +34,36 @@ export function registerStoryTools(server: McpServer) {
       include_content: z.boolean().optional().describe("Force content inclusion in results (Storyblok's 'resolve_relations' and 'resolve_links' might be relevant if 'content' is not directly returned for list views without it, or if it means fetching full story objects)."),
       content_status: z.enum(["draft", "published", "both"]).optional().describe("Fetch draft, published, or both versions of stories (maps to Storyblok's 'version' parameter: 'draft' or 'published'. 'both' will require two API calls)."),
       deep_filter: z.record(z.string()).optional().describe("Client-side filter on story content. Provide key-value pairs. Supports dot notation for nested fields, e.g., {'content.field_name': 'value'}."),
-      validate_schema: z.string().optional().describe("Component name to validate stories against. Results added to each story or a separate metadata field.")
+      validate_schema: z.string().optional().describe("Component name to validate stories against. Results added to each story or a separate metadata field."),
+      fields: z.array(z.string()).optional().describe("Limit the response payload to specific fields (dot notation supported)."),
+      summary_mode: z.boolean().optional().describe("Return condensed story information to reduce payload size."),
+      cursor: z.string().optional().describe("Cursor for pagination. Overrides page/per_page when provided."),
     },
     async (params: StoryFilterParams & {
       include_content?: boolean;
       content_status?: "draft" | "published" | "both";
       deep_filter?: Record<string, string>;
       validate_schema?: string;
+      fields?: string[];
+      summary_mode?: boolean;
+      cursor?: string;
     }) => {
       try {
-        // Helper function to access nested properties
-        const getValueByPath = (obj: any, path: string): any => {
-          if (obj === null || obj === undefined || typeof path !== 'string' || path === '') {
-            return undefined;
-          }
-          const parts = path.split('.');
-          let current = obj;
+        const summaryMode = params.summary_mode ?? false;
+        const selectedFields = params.fields ?? [];
+        const paginationState = determinePagination(params.page, params.per_page, params.cursor);
 
-          for (const part of parts) {
-            if (current === null || current === undefined) {
-              return undefined;
-            }
-
-            const isArrayIndex = /^\d+$/.test(part);
-            if (isArrayIndex && Array.isArray(current)) {
-              const index = parseInt(part, 10);
-              if (index >= current.length || index < 0) { // Out of bounds (negative index check too)
-                return undefined;
-              }
-              current = current[index];
-            } else if (typeof current === 'object' && current !== null && Object.prototype.hasOwnProperty.call(current, part)) {
-              // Ensures 'part' is an own property of 'current' for objects
-              current = (current as any)[part];
-            } else {
-              // Path segment not found, or trying to access property on non-object (e.g. string, number)
-              // or part not an own property
-              return undefined;
-            }
-          }
-          return current;
-        };
+        const fieldsRequireContent = selectedFields.some(field => field === 'content_type' || field.startsWith('content.'));
+        const shouldIncludeContent = Boolean(
+          params.include_content ||
+          params.deep_filter ||
+          params.validate_schema ||
+          fieldsRequireContent ||
+          summaryMode
+        );
 
         const fetchStoriesForVersion = async (version?: "draft" | "published") => {
-          const endpointPath = '/stories';
-          const urlParams = createPaginationParams(params.page, params.per_page);
+          const urlParams = createPaginationParams(paginationState.page, paginationState.per_page);
           addOptionalParams(urlParams, {
             starts_with: params.starts_with,
             by_slugs: params.by_slugs,
@@ -78,55 +71,92 @@ export function registerStoryTools(server: McpServer) {
             content_type: params.content_type,
             sort_by: params.sort_by,
             search_term: params.search_term,
-            version: version,
-            ...(params.include_content && { with_content: 1 }) // Assuming 'with_content=1' works, Storyblok uses 'resolve_relations' or similar
+            version
           });
 
-          const fullUrl = `${buildManagementUrl(endpointPath)}?${urlParams}`;
+          if (shouldIncludeContent) {
+            urlParams.set('with_content', '1');
+          }
+
+          const fullUrl = `${buildManagementUrl('/stories')}?${urlParams}`;
           const response = await fetch(fullUrl, { headers: getManagementHeaders() });
           return handleApiResponse(response, fullUrl);
         };
 
-        let fetchedData;
+        let fetchedData: { stories?: any[] } = {};
+        let draftStoriesResponse: any;
+        let publishedStoriesResponse: any;
+
         if (params.content_status === "both") {
-          const [draftStoriesResponse, publishedStoriesResponse] = await Promise.all([
+          [draftStoriesResponse, publishedStoriesResponse] = await Promise.all([
             fetchStoriesForVersion("draft"),
             fetchStoriesForVersion("published")
           ]);
 
-          const draftStories = draftStoriesResponse.stories || [];
-          const publishedStories = publishedStoriesResponse.stories || [];
-          const storiesMap = new Map();
-          publishedStories.forEach((story: any) => storiesMap.set(story.id, story));
-          draftStories.forEach((story: any) => storiesMap.set(story.id, story));
-          fetchedData = { stories: Array.from(storiesMap.values()) };
+          const storiesMap = new Map<number, any>();
+          const orderedStories: any[] = [];
+          const pushStories = (storyList: any[]) => {
+            storyList.forEach((story) => {
+              if (!storiesMap.has(story.id)) {
+                storiesMap.set(story.id, story);
+                orderedStories.push(story);
+              } else {
+                storiesMap.set(story.id, { ...storiesMap.get(story.id), ...story });
+              }
+            });
+          };
+
+          pushStories(publishedStoriesResponse?.stories ?? []);
+          pushStories(draftStoriesResponse?.stories ?? []);
+          fetchedData.stories = orderedStories;
         } else {
           fetchedData = await fetchStoriesForVersion(params.content_status);
         }
 
-        let stories = fetchedData.stories || [];
-        let responseMetadata: Record<string, any> = {};
+        let stories = fetchedData.stories ?? [];
+        const responseMetadata: Record<string, any> = {
+          filters: {
+            starts_with: params.starts_with,
+            by_slugs: params.by_slugs,
+            excluding_slugs: params.excluding_slugs,
+            content_type: params.content_type,
+            sort_by: params.sort_by,
+            search_term: params.search_term,
+            deep_filter: params.deep_filter,
+          },
+          summary_mode: summaryMode,
+        };
 
-        // Apply deep_filter
+        if (!responseMetadata.filters.deep_filter) {
+          delete responseMetadata.filters.deep_filter;
+        }
+
+        // Strengthen content_type reliability by client-side validation
+        if (params.content_type) {
+          stories = stories.filter((story: any) => {
+            const primaryComponent = story?.content?.component;
+            const explicitType = story?.content_type;
+            return primaryComponent === params.content_type || explicitType === params.content_type;
+          });
+        }
+
         if (params.deep_filter && Object.keys(params.deep_filter).length > 0) {
           stories = stories.filter((story: any) => {
             return Object.entries(params.deep_filter!).every(([path, expectedValue]) => {
-              // Adjust path to be relative to story object if it starts with 'content.'
-              const actualPath = path.startsWith('content.') ? path : `content.${path}`;
-              const value = getValueByPath(story, actualPath);
-              return String(value) === expectedValue;
+              const normalizedPath = path.startsWith('content.') ? path : `content.${path}`;
+              const value = getValueByPath(story, normalizedPath);
+              return value !== undefined && String(value) === expectedValue;
             });
           });
         }
 
-        // Apply validate_schema
         if (params.validate_schema) {
           const componentNameToValidate = params.validate_schema;
-          responseMetadata.validated_schema_component_name = componentNameToValidate; // Renamed for clarity
+          responseMetadata.validated_schema_component_name = componentNameToValidate;
           const componentSchema = await getComponentSchemaByName(componentNameToValidate);
 
           if (!componentSchema) {
-            responseMetadata.validation_schema_error = `Component schema for '${componentNameToValidate}' not found.`; // Renamed for consistency
+            responseMetadata.validation_schema_error = `Component schema for '${componentNameToValidate}' not found.`;
           } else {
             stories = stories.map((story: any) => {
               if (story.content?.component === componentNameToValidate) {
@@ -137,37 +167,409 @@ export function registerStoryTools(server: McpServer) {
                   extraneousFields: string[];
                 } = { isValid: true, errors: [], missingFields: [], extraneousFields: [] };
 
-                const schemaFields = componentSchema;
+                const schemaFields = componentSchema as Record<string, any>;
                 const contentFieldsToValidate = story.content || {};
 
                 for (const fieldName in schemaFields) {
-                  const fieldDef = schemaFields[fieldName] as any;
-                  if (fieldDef.required && contentFieldsToValidate[fieldName] === undefined) {
+                  const fieldDef = schemaFields[fieldName];
+                  if (fieldDef?.required && contentFieldsToValidate[fieldName] === undefined) {
                     validationResult.missingFields.push(fieldName);
                     validationResult.errors.push({ field: fieldName, type: "missing_required", message: `Field '${fieldName}' is required.` });
                   }
                 }
+
                 for (const contentFieldName in contentFieldsToValidate) {
-                  if (!schemaFields.hasOwnProperty(contentFieldName)) {
+                  if (!Object.prototype.hasOwnProperty.call(schemaFields, contentFieldName)) {
                     validationResult.extraneousFields.push(contentFieldName);
                     validationResult.errors.push({ field: contentFieldName, type: "extraneous_field", message: `Field '${contentFieldName}' not in schema.` });
                   }
                 }
+
                 if (validationResult.errors.length > 0) validationResult.isValid = false;
                 return { ...story, validation: validationResult };
               }
-              return story; // No validation object if component doesn't match
+              return story;
             });
           }
         }
 
-        const finalResponseData = { responseMetadata: responseMetadata, stories_count: stories.length, stories: stories };
+        const hasMore = (() => {
+          if (params.content_status === 'both') {
+            const draftCount = draftStoriesResponse?.stories?.length ?? 0;
+            const publishedCount = publishedStoriesResponse?.stories?.length ?? 0;
+            return draftCount === paginationState.per_page || publishedCount === paginationState.per_page;
+          }
+          return (fetchedData?.stories?.length ?? 0) === paginationState.per_page;
+        })();
+
+        const paginationMetadata = {
+          page: paginationState.page,
+          per_page: paginationState.per_page,
+          cursor_provided: paginationState.fromCursor,
+          applied_cursor: paginationState.rawCursor ?? null,
+          next_cursor: hasMore ? encodeCursor({ page: paginationState.page + 1, per_page: paginationState.per_page }) : null,
+          prev_cursor: paginationState.page > 1 ? encodeCursor({ page: paginationState.page - 1, per_page: paginationState.per_page }) : null,
+          has_next_page: hasMore,
+        };
+
+        responseMetadata.pagination = paginationMetadata;
+        if (selectedFields.length > 0) {
+          responseMetadata.selected_fields = selectedFields;
+        }
+
+        const transformedStories = stories.map((story: any) => transformStoryForResponse(story, {
+          fields: selectedFields,
+          summaryMode,
+        }));
+
+        const finalResponseData = {
+          responseMetadata,
+          stories_count: transformedStories.length,
+          stories: transformedStories,
+        };
 
         return {
           content: [
             {
               type: "text",
               text: JSON.stringify(finalResponseData, null, 2)
+            }
+          ]
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Error: ${error instanceof Error ? error.message : String(error)}`
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  // Fetch stories by specific component usage
+  server.tool(
+    "fetch-stories-by-component",
+    "Fetches stories that use a specific component, with optional nested component inspection",
+    {
+      component_name: z.string().describe("Component (content type) name to search for."),
+      include_nested: z.boolean().optional().default(true).describe("Search nested components inside bloks and arrays."),
+      content_status: z.enum(["draft", "published", "both"]).optional().describe("Which content version(s) to inspect."),
+      page: z.number().optional().describe("Page number when not using a cursor."),
+      per_page: z.number().optional().describe("Items per page (default 25, max 100)."),
+      cursor: z.string().optional().describe("Cursor token for pagination."),
+      starts_with: z.string().optional().describe("Limit candidate stories to those whose slug starts with this value."),
+      by_slugs: z.string().optional().describe("Comma separated list of slugs to include."),
+      excluding_slugs: z.string().optional().describe("Comma separated list of slugs to exclude."),
+      sort_by: z.string().optional().describe("Sort order (e.g. 'created_at:desc')."),
+      search_term: z.string().optional().describe("Apply Storyblok's search_term filter before component inspection."),
+      fields: z.array(z.string()).optional().describe("Return only these fields from each matching story."),
+      summary_mode: z.boolean().optional().describe("Return condensed story information (default: true)."),
+    },
+    async (params) => {
+      try {
+        const summaryMode = params.summary_mode ?? true;
+        const selectedFields = params.fields ?? [];
+        const paginationState = determinePagination(params.page, params.per_page, params.cursor);
+        const includeNested = params.include_nested ?? true;
+
+        const fetchStoriesForVersion = async (version?: "draft" | "published") => {
+          const urlParams = createPaginationParams(paginationState.page, paginationState.per_page);
+          addOptionalParams(urlParams, {
+            starts_with: params.starts_with,
+            by_slugs: params.by_slugs,
+            excluding_slugs: params.excluding_slugs,
+            sort_by: params.sort_by,
+            search_term: params.search_term,
+            content_type: params.component_name,
+            version,
+          });
+
+          urlParams.set('with_content', '1');
+
+          const fullUrl = `${buildManagementUrl('/stories')}?${urlParams}`;
+          const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+          return handleApiResponse(response, fullUrl);
+        };
+
+        let candidates: any[] = [];
+        let draftStoriesResponse: any;
+        let publishedStoriesResponse: any;
+
+        if (params.content_status === 'both') {
+          [draftStoriesResponse, publishedStoriesResponse] = await Promise.all([
+            fetchStoriesForVersion('draft'),
+            fetchStoriesForVersion('published')
+          ]);
+
+          const storiesMap = new Map<number, any>();
+          const pushStories = (storyList: any[]) => {
+            storyList.forEach((story) => {
+              if (!storiesMap.has(story.id)) {
+                storiesMap.set(story.id, story);
+              } else {
+                storiesMap.set(story.id, { ...storiesMap.get(story.id), ...story });
+              }
+            });
+          };
+
+          pushStories(publishedStoriesResponse?.stories ?? []);
+          pushStories(draftStoriesResponse?.stories ?? []);
+          candidates = Array.from(storiesMap.values());
+        } else {
+          const response = await fetchStoriesForVersion(params.content_status);
+          candidates = response?.stories ?? [];
+          publishedStoriesResponse = response;
+        }
+
+        const matches = candidates
+          .map((story) => {
+            const usage = storyUsesComponent(story, params.component_name, includeNested);
+            if (!usage.found) return null;
+            return { story, usage };
+          })
+          .filter((value): value is { story: any; usage: { found: boolean; matches: string[] } } => Boolean(value));
+
+        const transformedMatches = matches.map((match) => ({
+          story: transformStoryForResponse(match.story, { fields: selectedFields, summaryMode }),
+          component_usage_paths: match.usage.matches,
+        }));
+
+        const hasMore = (() => {
+          if (params.content_status === 'both') {
+            const draftCount = draftStoriesResponse?.stories?.length ?? 0;
+            const publishedCount = publishedStoriesResponse?.stories?.length ?? 0;
+            return draftCount === paginationState.per_page || publishedCount === paginationState.per_page;
+          }
+          return (publishedStoriesResponse?.stories?.length ?? 0) === paginationState.per_page;
+        })();
+
+        const paginationMetadata = {
+          page: paginationState.page,
+          per_page: paginationState.per_page,
+          cursor_provided: paginationState.fromCursor,
+          applied_cursor: paginationState.rawCursor ?? null,
+          next_cursor: hasMore ? encodeCursor({ page: paginationState.page + 1, per_page: paginationState.per_page }) : null,
+          prev_cursor: paginationState.page > 1 ? encodeCursor({ page: paginationState.page - 1, per_page: paginationState.per_page }) : null,
+          has_next_page: hasMore,
+        };
+
+        const responseMetadata = {
+          component_name: params.component_name,
+          include_nested: includeNested,
+          summary_mode: summaryMode,
+          selected_fields: selectedFields.length > 0 ? selectedFields : undefined,
+          total_candidates: candidates.length,
+          matches_count: transformedMatches.length,
+          pagination: paginationMetadata,
+          filters: {
+            starts_with: params.starts_with,
+            by_slugs: params.by_slugs,
+            excluding_slugs: params.excluding_slugs,
+            sort_by: params.sort_by,
+            search_term: params.search_term,
+          },
+        };
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                responseMetadata,
+                matches: transformedMatches,
+              }, null, 2)
+            }
+          ]
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Error: ${error instanceof Error ? error.message : String(error)}`
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  // Summarise component usage across multiple pages
+  server.tool(
+    "get-component-usage",
+    "Scans stories to report where a component is used, returning summary statistics and optional story details.",
+    {
+      component_name: z.string().describe("Component (content type) name to analyse."),
+      include_nested: z.boolean().optional().default(true).describe("Search nested components inside bloks and arrays."),
+      content_status: z.enum(["draft", "published", "both"]).optional().describe("Which content version(s) to inspect."),
+      page: z.number().optional().describe("Starting page number when not using a cursor."),
+      per_page: z.number().optional().describe("Items per page when scanning (default 25, max 100)."),
+      cursor: z.string().optional().describe("Cursor token indicating where to resume scanning."),
+      max_pages: z.number().optional().describe("Maximum number of pages to scan in a single request (default 3)."),
+      max_results: z.number().optional().describe("Maximum number of story details to include in the response."),
+      starts_with: z.string().optional().describe("Limit candidate stories to those whose slug starts with this value."),
+      by_slugs: z.string().optional().describe("Comma separated list of slugs to include."),
+      excluding_slugs: z.string().optional().describe("Comma separated list of slugs to exclude."),
+      sort_by: z.string().optional().describe("Sort order (e.g. 'created_at:desc')."),
+      search_term: z.string().optional().describe("Apply Storyblok's search_term filter before component inspection."),
+      fields: z.array(z.string()).optional().describe("Return only these fields from each matching story."),
+      summary_mode: z.boolean().optional().describe("Return condensed story information (default: true)."),
+    },
+    async (params) => {
+      try {
+        const summaryMode = params.summary_mode ?? true;
+        const selectedFields = params.fields ?? [];
+        const includeNested = params.include_nested ?? true;
+        const paginationState = determinePagination(params.page, params.per_page, params.cursor);
+        const maxPages = Math.max(1, params.max_pages ?? 3);
+        const maxResults = params.max_results && params.max_results > 0 ? params.max_results : undefined;
+
+        const fetchStoriesForVersion = async (page: number, version?: "draft" | "published") => {
+          const urlParams = createPaginationParams(page, paginationState.per_page);
+          addOptionalParams(urlParams, {
+            starts_with: params.starts_with,
+            by_slugs: params.by_slugs,
+            excluding_slugs: params.excluding_slugs,
+            sort_by: params.sort_by,
+            search_term: params.search_term,
+            content_type: params.component_name,
+            version,
+          });
+
+          urlParams.set('with_content', '1');
+
+          const fullUrl = `${buildManagementUrl('/stories')}?${urlParams}`;
+          const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+          return handleApiResponse(response, fullUrl);
+        };
+
+        let page = paginationState.page;
+        let pagesScanned = 0;
+        let storiesChecked = 0;
+        let storiesWithComponent = 0;
+        const detailedMatches: Array<{ story: any; usage: { found: boolean; matches: string[] } }> = [];
+        let hasMore = false;
+
+        while (pagesScanned < maxPages && (!maxResults || detailedMatches.length < maxResults)) {
+          let draftResponse: any;
+          let publishedResponse: any;
+          let candidates: any[] = [];
+
+          if (params.content_status === 'both') {
+            [draftResponse, publishedResponse] = await Promise.all([
+              fetchStoriesForVersion(page, 'draft'),
+              fetchStoriesForVersion(page, 'published')
+            ]);
+
+            const storiesMap = new Map<number, any>();
+            const pushStories = (storyList: any[]) => {
+              storyList.forEach((story) => {
+                if (!storiesMap.has(story.id)) {
+                  storiesMap.set(story.id, story);
+                } else {
+                  storiesMap.set(story.id, { ...storiesMap.get(story.id), ...story });
+                }
+              });
+            };
+
+            pushStories(publishedResponse?.stories ?? []);
+            pushStories(draftResponse?.stories ?? []);
+            candidates = Array.from(storiesMap.values());
+          } else {
+            const response = await fetchStoriesForVersion(page, params.content_status);
+            candidates = response?.stories ?? [];
+            publishedResponse = response;
+          }
+
+          storiesChecked += candidates.length;
+
+          const pageMatches = candidates
+            .map((story) => {
+              const usage = storyUsesComponent(story, params.component_name, includeNested);
+              if (!usage.found) return null;
+              return { story, usage };
+            })
+            .filter((value): value is { story: any; usage: { found: boolean; matches: string[] } } => Boolean(value));
+
+          storiesWithComponent += pageMatches.length;
+
+          for (const match of pageMatches) {
+            if (maxResults && detailedMatches.length >= maxResults) {
+              break;
+            }
+            detailedMatches.push(match);
+          }
+
+          const pageHasMore = (() => {
+            if (params.content_status === 'both') {
+              const draftCount = draftResponse?.stories?.length ?? 0;
+              const publishedCount = publishedResponse?.stories?.length ?? 0;
+              return draftCount === paginationState.per_page || publishedCount === paginationState.per_page;
+            }
+            return (publishedResponse?.stories?.length ?? 0) === paginationState.per_page;
+          })();
+
+          pagesScanned += 1;
+          page += 1;
+
+          if (!pageHasMore) {
+            hasMore = false;
+            break;
+          }
+
+          hasMore = true;
+
+          if (maxResults && detailedMatches.length >= maxResults) {
+            break;
+          }
+        }
+
+        const nextCursor = hasMore ? encodeCursor({ page, per_page: paginationState.per_page }) : null;
+
+        const responseMetadata = {
+          component_name: params.component_name,
+          include_nested: includeNested,
+          summary_mode: summaryMode,
+          selected_fields: selectedFields.length > 0 ? selectedFields : undefined,
+          stories_checked: storiesChecked,
+          stories_with_component: storiesWithComponent,
+          detailed_matches_returned: detailedMatches.length,
+          pagination: {
+            page: paginationState.page,
+            per_page: paginationState.per_page,
+            cursor_provided: paginationState.fromCursor,
+            applied_cursor: paginationState.rawCursor ?? null,
+            next_cursor: nextCursor,
+            has_next_page: Boolean(nextCursor),
+            max_pages_scanned: pagesScanned,
+          },
+          filters: {
+            starts_with: params.starts_with,
+            by_slugs: params.by_slugs,
+            excluding_slugs: params.excluding_slugs,
+            sort_by: params.sort_by,
+            search_term: params.search_term,
+          },
+        };
+
+        const matches = detailedMatches.map((match) => ({
+          story: transformStoryForResponse(match.story, { fields: selectedFields, summaryMode }),
+          component_usage_paths: match.usage.matches,
+        }));
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                responseMetadata,
+                matches,
+              }, null, 2)
             }
           ]
         };

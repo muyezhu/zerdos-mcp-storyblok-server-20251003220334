@@ -49,6 +49,11 @@ export interface PaginationParams {
   per_page?: number;
 }
 
+export interface CursorState {
+  page: number;
+  per_page: number;
+}
+
 export interface StoryFilterParams extends PaginationParams {
   starts_with?: string;
   by_slugs?: string;
@@ -56,6 +61,9 @@ export interface StoryFilterParams extends PaginationParams {
   content_type?: string;
   sort_by?: string;
   search_term?: string;
+  fields?: string[];
+  summary_mode?: boolean;
+  cursor?: string;
 }
 
 export interface SearchParams extends PaginationParams {
