@@ -11,212 +11,186 @@ import type { StoryFilterParams } from '../types/index';
 import { getComponentSchemaByName } from '../tools/components';
 
 export function registerStoryTools(server: McpServer) {
-  // Fetch stories with filtering
   server.tool(
     "fetch-stories",
-    "Fetches stories from Storyblok space with optional filtering",
+    "Fetches stories from Storyblok space with optional filtering and response shaping",
     {
-      page: z.number().optional().describe("Page number for pagination (default: 1)"),
-      per_page: z.number().optional().describe("Number of stories per page (default: 25, max: 100)"),
-      starts_with: z.string().optional().describe("Filter by story slug starting with this value"),
-      by_slugs: z.string().optional().describe("Filter by comma-separated story slugs"),
-      excluding_slugs: z.string().optional().describe("Exclude stories with these comma-separated slugs"),
-      content_type: z.string().optional().describe("Filter by content type/component name"),
-      sort_by: z.string().optional().describe("Sort field (e.g., 'created_at:desc', 'name:asc')"),
-      search_term: z.string().optional().describe("Search term to filter stories"),
-      include_content: z.boolean().optional().describe("Force content inclusion in results (Storyblok's 'resolve_relations' and 'resolve_links' might be relevant if 'content' is not directly returned for list views without it, or if it means fetching full story objects)."),
-      content_status: z.enum(["draft", "published", "both"]).optional().describe("Fetch draft, published, or both versions of stories (maps to Storyblok's 'version' parameter: 'draft' or 'published'. 'both' will require two API calls)."),
-      deep_filter: z.record(z.string()).optional().describe("Client-side filter on story content. Provide key-value pairs. Supports dot notation for nested fields, e.g., {'content.field_name': 'value'}."),
-      validate_schema: z.string().optional().describe("Component name to validate stories against. Results added to each story or a separate metadata field.")
+        page: z.number().optional().describe("Page number for pagination (default: 1)"),
+        per_page: z.number().optional().describe("Number of stories per page (default: 25, max: 100)"),
+        starts_with: z.string().optional().describe("Filter by story slug starting with this value"),
+        by_slugs: z.string().optional().describe("Filter by comma-separated story slugs"),
+        excluding_slugs: z.string().optional().describe("Exclude stories with these comma-separated slugs"),
+        content_type: z.string().optional().describe("Filter by content type/component name"),
+        sort_by: z.string().optional().describe("Sort field (e.g., 'created_at:desc', 'name:asc')"),
+        search_term: z.string().optional().describe("Search term to filter stories"),
+        content_status: z.enum(["draft", "published", "both"]).optional().describe("Fetch draft, published, or both versions of stories ('both' requires two API calls)."),
+        fields: z.array(z.string()).optional().describe("Specific fields to return (e.g., 'id', 'name', 'slug', 'content.component'). Overrides summary_mode if both are used."),
+        summary_mode: z.boolean().optional().describe("If true, returns a condensed summary of each story (id, name, slug, published status, content type)."),
+        deep_filter: z.record(z.string()).optional().describe("Client-side filter on story content. Provide key-value pairs. Supports dot notation, e.g., {'content.field_name': 'value'}."),
+        validate_schema: z.string().optional().describe("Component name to validate stories against. Results added to each story."),
+        include_content: z.boolean().optional().describe("Force content inclusion in results (may be needed for deep_filter or validation)."),
     },
     async (params: StoryFilterParams & {
-      include_content?: boolean;
-      content_status?: "draft" | "published" | "both";
-      deep_filter?: Record<string, string>;
-      validate_schema?: string;
+        fields?: string[];
+        summary_mode?: boolean;
+        include_content?: boolean;
+        content_status?: "draft" | "published" | "both";
+        deep_filter?: Record<string, string>;
+        validate_schema?: string;
     }) => {
-      try {
-        // Helper function to access nested properties
-        const getValueByPath = (obj: any, path: string): any => {
-          if (obj === null || obj === undefined || typeof path !== 'string' || path === '') {
-            return undefined;
-          }
-          const parts = path.split('.');
-          let current = obj;
+        try {
+            const getValueByPath = (obj: any, path: string): any => {
+                return path.split('.').reduce((acc, part) => acc && acc[part], obj);
+            };
 
-          for (const part of parts) {
-            if (current === null || current === undefined) {
-              return undefined;
-            }
+            const fetchStoriesForVersion = async (version?: "draft" | "published") => {
+                const endpointPath = '/stories';
+                const urlParams = createPaginationParams(params.page, params.per_page);
+                addOptionalParams(urlParams, {
+                    starts_with: params.starts_with,
+                    by_slugs: params.by_slugs,
+                    excluding_slugs: params.excluding_slugs,
+                    content_type: params.content_type,
+                    sort_by: params.sort_by,
+                    search_term: params.search_term,
+                    version: version,
+                    ...(params.include_content && { with_content: 1 })
+                });
 
-            const isArrayIndex = /^\d+$/.test(part);
-            if (isArrayIndex && Array.isArray(current)) {
-              const index = parseInt(part, 10);
-              if (index >= current.length || index < 0) { // Out of bounds (negative index check too)
-                return undefined;
-              }
-              current = current[index];
-            } else if (typeof current === 'object' && current !== null && Object.prototype.hasOwnProperty.call(current, part)) {
-              // Ensures 'part' is an own property of 'current' for objects
-              current = (current as any)[part];
+                const fullUrl = `${buildManagementUrl(endpointPath)}?${urlParams}`;
+                const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+                return handleApiResponse(response, fullUrl);
+            };
+
+            let stories: any[] = [];
+            let paginationInfo: any = {};
+            let responseMetadata: Record<string, any> = {};
+
+            if (params.content_status === "both") {
+                const [draftResponse, publishedResponse] = await Promise.all([
+                    fetchStoriesForVersion("draft"),
+                    fetchStoriesForVersion("published")
+                ]);
+                paginationInfo = draftResponse.pagination;
+                responseMetadata.pagination_note = "Pagination data is from the 'draft' version call.";
+
+                const draftStories = draftResponse.data.stories || [];
+                const publishedStories = publishedResponse.data.stories || [];
+                const storiesMap = new Map();
+                publishedStories.forEach((story: any) => storiesMap.set(story.id, story));
+                draftStories.forEach((story: any) => storiesMap.set(story.id, story));
+                stories = Array.from(storiesMap.values());
             } else {
-              // Path segment not found, or trying to access property on non-object (e.g. string, number)
-              // or part not an own property
-              return undefined;
+                const { data, pagination } = await fetchStoriesForVersion(params.content_status);
+                stories = data.stories || [];
+                paginationInfo = pagination;
             }
-          }
-          return current;
-        };
 
-        const fetchStoriesForVersion = async (version?: "draft" | "published") => {
-          const endpointPath = '/stories';
-          const urlParams = createPaginationParams(params.page, params.per_page);
-          addOptionalParams(urlParams, {
-            starts_with: params.starts_with,
-            by_slugs: params.by_slugs,
-            excluding_slugs: params.excluding_slugs,
-            content_type: params.content_type,
-            sort_by: params.sort_by,
-            search_term: params.search_term,
-            version: version,
-            ...(params.include_content && { with_content: 1 }) // Assuming 'with_content=1' works, Storyblok uses 'resolve_relations' or similar
-          });
+            if (params.deep_filter) {
+                stories = stories.filter(story =>
+                    Object.entries(params.deep_filter!).every(([path, expectedValue]) =>
+                        String(getValueByPath(story, path)) === expectedValue
+                    )
+                );
+            }
 
-          const fullUrl = `${buildManagementUrl(endpointPath)}?${urlParams}`;
-          const response = await fetch(fullUrl, { headers: getManagementHeaders() });
-          return handleApiResponse(response, fullUrl);
-        };
+            if (params.validate_schema) {
+                const componentName = params.validate_schema;
+                responseMetadata.validated_schema = componentName;
+                const componentSchema = await getComponentSchemaByName(componentName);
 
-        let fetchedData;
-        if (params.content_status === "both") {
-          const [draftStoriesResponse, publishedStoriesResponse] = await Promise.all([
-            fetchStoriesForVersion("draft"),
-            fetchStoriesForVersion("published")
-          ]);
-
-          const draftStories = draftStoriesResponse.stories || [];
-          const publishedStories = publishedStoriesResponse.stories || [];
-          const storiesMap = new Map();
-          publishedStories.forEach((story: any) => storiesMap.set(story.id, story));
-          draftStories.forEach((story: any) => storiesMap.set(story.id, story));
-          fetchedData = { stories: Array.from(storiesMap.values()) };
-        } else {
-          fetchedData = await fetchStoriesForVersion(params.content_status);
-        }
-
-        let stories = fetchedData.stories || [];
-        let responseMetadata: Record<string, any> = {};
-
-        // Apply deep_filter
-        if (params.deep_filter && Object.keys(params.deep_filter).length > 0) {
-          stories = stories.filter((story: any) => {
-            return Object.entries(params.deep_filter!).every(([path, expectedValue]) => {
-              // Adjust path to be relative to story object if it starts with 'content.'
-              const actualPath = path.startsWith('content.') ? path : `content.${path}`;
-              const value = getValueByPath(story, actualPath);
-              return String(value) === expectedValue;
-            });
-          });
-        }
-
-        // Apply validate_schema
-        if (params.validate_schema) {
-          const componentNameToValidate = params.validate_schema;
-          responseMetadata.validated_schema_component_name = componentNameToValidate; // Renamed for clarity
-          const componentSchema = await getComponentSchemaByName(componentNameToValidate);
-
-          if (!componentSchema) {
-            responseMetadata.validation_schema_error = `Component schema for '${componentNameToValidate}' not found.`; // Renamed for consistency
-          } else {
-            stories = stories.map((story: any) => {
-              if (story.content?.component === componentNameToValidate) {
-                const validationResult: {
-                  isValid: boolean;
-                  errors: Array<{ field: string; type: string; message: string }>;
-                  missingFields: string[];
-                  extraneousFields: string[];
-                } = { isValid: true, errors: [], missingFields: [], extraneousFields: [] };
-
-                const schemaFields = componentSchema;
-                const contentFieldsToValidate = story.content || {};
-
-                for (const fieldName in schemaFields) {
-                  const fieldDef = schemaFields[fieldName] as any;
-                  if (fieldDef.required && contentFieldsToValidate[fieldName] === undefined) {
-                    validationResult.missingFields.push(fieldName);
-                    validationResult.errors.push({ field: fieldName, type: "missing_required", message: `Field '${fieldName}' is required.` });
-                  }
+                if (!componentSchema) {
+                    responseMetadata.validation_error = `Component schema for '${componentName}' not found.`;
+                } else {
+                    stories = stories.map(story => {
+                        if (story.content?.component === componentName) {
+                            const content = story.content || {};
+                            const missingFields = Object.keys(componentSchema).filter(
+                                field => (componentSchema[field] as any).required && content[field] === undefined
+                            );
+                            const extraneousFields = Object.keys(content).filter(
+                                field => !componentSchema.hasOwnProperty(field)
+                            );
+                            const isValid = missingFields.length === 0 && extraneousFields.length === 0;
+                            return { ...story, validation: { isValid, missingFields, extraneousFields } };
+                        }
+                        return story;
+                    });
                 }
-                for (const contentFieldName in contentFieldsToValidate) {
-                  if (!schemaFields.hasOwnProperty(contentFieldName)) {
-                    validationResult.extraneousFields.push(contentFieldName);
-                    validationResult.errors.push({ field: contentFieldName, type: "extraneous_field", message: `Field '${contentFieldName}' not in schema.` });
-                  }
-                }
-                if (validationResult.errors.length > 0) validationResult.isValid = false;
-                return { ...story, validation: validationResult };
-              }
-              return story; // No validation object if component doesn't match
-            });
-          }
+            }
+
+            let processedStories = stories;
+            const summaryFields = ['id', 'name', 'slug', 'published_at', 'content.component'];
+            let fieldsToSelect = params.fields;
+            if (!fieldsToSelect && params.summary_mode) {
+                fieldsToSelect = summaryFields;
+            }
+
+            if (fieldsToSelect) {
+                processedStories = stories.map(story => {
+                    const newStory: Record<string, any> = {};
+                    fieldsToSelect!.forEach(fieldPath => {
+                        const value = getValueByPath(story, fieldPath);
+                        const outputKey = fieldPath.replace(/\./g, '_');
+                        newStory[outputKey] = value;
+                    });
+                    return newStory;
+                });
+            }
+
+            const finalResponseData = {
+                responseMetadata,
+                pagination: paginationInfo,
+                stories_count: processedStories.length,
+                stories: processedStories
+            };
+
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(finalResponseData, null, 2)
+                }]
+            };
+
+        } catch (error) {
+            return {
+                isError: true,
+                content: [{
+                    type: "text",
+                    text: `Error: ${error instanceof Error ? error.message : String(error)}`
+                }]
+            };
         }
-
-        const finalResponseData = { responseMetadata: responseMetadata, stories_count: stories.length, stories: stories };
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(finalResponseData, null, 2)
-            }
-          ]
-        };
-      } catch (error) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : String(error)}`
-            }
-          ]
-        };
-      }
     }
   );
 
-  // Get specific story
   server.tool(
     "get-story",
     "Gets a specific story by ID or slug",
     {
-      id: z.string().describe("Story ID or slug")
+        id: z.string().describe("Story ID or slug")
     },
     async ({ id }) => {
-      try {
-        const endpointPath = `/stories/${id}`;
-        const fullUrl = buildManagementUrl(endpointPath);
-        const response = await fetch(fullUrl, { headers: getManagementHeaders() });
-        const data = await handleApiResponse(response, fullUrl);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(data, null, 2)
-            }
-          ]
-        };
-      } catch (error) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : String(error)}`
-            }
-          ]
-        };
-      }
+        try {
+            const endpointPath = `/stories/${id}`;
+            const fullUrl = buildManagementUrl(endpointPath);
+            const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+            const { data } = await handleApiResponse(response, fullUrl);
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(data, null, 2)
+                }]
+            };
+        } catch (error) {
+            return {
+                isError: true,
+                content: [{
+                    type: "text",
+                    text: `Error: ${error instanceof Error ? error.message : String(error)}`
+                }]
+            };
+        }
     }
   );
 
@@ -307,7 +281,7 @@ export function registerStoryTools(server: McpServer) {
           body: JSON.stringify(storyPayload)
         });
 
-        let creationData = await handleApiResponse(createResponse, createFullUrl);
+        let { data: creationData } = await handleApiResponse(createResponse, createFullUrl);
         const storyId = creationData?.story?.id;
         let publishStatus: any = null;
 
@@ -320,7 +294,7 @@ export function registerStoryTools(server: McpServer) {
               method: 'POST',
               headers: getManagementHeaders(),
             });
-            await handleApiResponse(publishResponse, publishFullUrl); // Throws on error
+            await handleApiResponse(publishResponse, publishFullUrl);
             publishStatus = { success: true, message: "Story published successfully." };
           } catch (publishError) {
             publishStatus = { success: false, message: `Story created, but publishing failed: ${publishError instanceof Error ? publishError.message : String(publishError)}` };
@@ -334,7 +308,8 @@ export function registerStoryTools(server: McpServer) {
             const getEndpointPath = `/stories/${storyId}`;
             const getFullUrl = buildManagementUrl(getEndpointPath);
             const getResponse = await fetch(getFullUrl, { headers: getManagementHeaders() });
-            finalData = await handleApiResponse(getResponse, getFullUrl);
+            const { data } = await handleApiResponse(getResponse, getFullUrl);
+            finalData = data;
           } catch (fetchError) {
             // If fetching the full story fails, we can still return the creation data, but add a note.
             finalData = creationData; // Fallback to creation data
@@ -404,7 +379,7 @@ export function registerStoryTools(server: McpServer) {
           }
         );
 
-        const data = await handleApiResponse(response, fullUrl);
+        const { data } = await handleApiResponse(response, fullUrl);
 
         // Publish if requested
         if (publish) {
@@ -480,159 +455,133 @@ export function registerStoryTools(server: McpServer) {
     }
   );
 
-  // Publish story
   server.tool(
     "publish-story",
     "Publishes a story in Storyblok",
     {
-      id: z.string().describe("Story ID")
+        id: z.string().describe("Story ID")
     },
     async ({ id }) => {
-      try {
-        const endpointPath = `/stories/${id}/publish`;
-        const fullUrl = buildManagementUrl(endpointPath);
-        const response = await fetch(fullUrl, {
-            method: 'POST',
-            headers: getManagementHeaders()
-          }
-        );
-
-        const data = await handleApiResponse(response, fullUrl);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(data, null, 2)
-            }
-          ]
-        };
-      } catch (error) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : String(error)}`
-            }
-          ]
-        };
-      }
+        try {
+            const endpointPath = `/stories/${id}/publish`;
+            const fullUrl = buildManagementUrl(endpointPath);
+            const response = await fetch(fullUrl, {
+                method: 'POST',
+                headers: getManagementHeaders()
+            });
+            const { data } = await handleApiResponse(response, fullUrl);
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(data, null, 2)
+                }]
+            };
+        } catch (error) {
+            return {
+                isError: true,
+                content: [{
+                    type: "text",
+                    text: `Error: ${error instanceof Error ? error.message : String(error)}`
+                }]
+            };
+        }
     }
   );
 
-  // Unpublish story
   server.tool(
     "unpublish-story",
     "Unpublishes a story in Storyblok",
     {
-      id: z.string().describe("Story ID")
+        id: z.string().describe("Story ID")
     },
     async ({ id }) => {
-      try {
-        const endpointPath = `/stories/${id}/unpublish`;
-        const fullUrl = buildManagementUrl(endpointPath);
-        const response = await fetch(fullUrl, {
-            method: 'POST',
-            headers: getManagementHeaders()
-          }
-        );
-
-        const data = await handleApiResponse(response, fullUrl);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(data, null, 2)
-            }
-          ]
-        };
-      } catch (error) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : String(error)}`
-            }
-          ]
-        };
-      }
+        try {
+            const endpointPath = `/stories/${id}/unpublish`;
+            const fullUrl = buildManagementUrl(endpointPath);
+            const response = await fetch(fullUrl, {
+                method: 'POST',
+                headers: getManagementHeaders()
+            });
+            const { data } = await handleApiResponse(response, fullUrl);
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(data, null, 2)
+                }]
+            };
+        } catch (error) {
+            return {
+                isError: true,
+                content: [{
+                    type: "text",
+                    text: `Error: ${error instanceof Error ? error.message : String(error)}`
+                }]
+            };
+        }
     }
   );
 
-  // Get story versions
   server.tool(
     "get-story-versions",
     "Gets all versions of a story",
     {
-      id: z.string().describe("Story ID")
+        id: z.string().describe("Story ID")
     },
     async ({ id }) => {
-      try {
-        const endpointPath = `/stories/${id}/versions`;
-        const fullUrl = buildManagementUrl(endpointPath);
-        const response = await fetch(fullUrl, { headers: getManagementHeaders() });
-        const data = await handleApiResponse(response, fullUrl);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(data, null, 2)
-            }
-          ]
-        };
-      } catch (error) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : String(error)}`
-            }
-          ]
-        };
-      }
+        try {
+            const endpointPath = `/stories/${id}/versions`;
+            const fullUrl = buildManagementUrl(endpointPath);
+            const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+            const { data } = await handleApiResponse(response, fullUrl);
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(data, null, 2)
+                }]
+            };
+        } catch (error) {
+            return {
+                isError: true,
+                content: [{
+                    type: "text",
+                    text: `Error: ${error instanceof Error ? error.message : String(error)}`
+                }]
+            };
+        }
     }
   );
 
-  // Restore story
   server.tool(
     "restore-story",
     "Restores a story to a specific version",
     {
-      id: z.string().describe("Story ID"),
-      version_id: z.string().describe("Version ID to restore to")
+        id: z.string().describe("Story ID"),
+        version_id: z.string().describe("Version ID to restore to")
     },
     async ({ id, version_id }) => {
-      try {
-        const endpointPath = `/stories/${id}/restore/${version_id}`;
-        const fullUrl = buildManagementUrl(endpointPath);
-        const response = await fetch(fullUrl, {
-            method: 'POST',
-            headers: getManagementHeaders()
-          }
-        );
-
-        const data = await handleApiResponse(response, fullUrl);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(data, null, 2)
-            }
-          ]
-        };
-      } catch (error) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : String(error)}`
-            }
-          ]
-        };
-      }
+        try {
+            const endpointPath = `/stories/${id}/restore/${version_id}`;
+            const fullUrl = buildManagementUrl(endpointPath);
+            const response = await fetch(fullUrl, {
+                method: 'POST',
+                headers: getManagementHeaders()
+            });
+            const { data } = await handleApiResponse(response, fullUrl);
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(data, null, 2)
+                }]
+            };
+        } catch (error) {
+            return {
+                isError: true,
+                content: [{
+                    type: "text",
+                    text: `Error: ${error instanceof Error ? error.message : String(error)}`
+                }]
+            };
+        }
     }
   );
 
@@ -676,7 +625,7 @@ export function registerStoryTools(server: McpServer) {
           const storyEndpointPath = `/stories/${story_id}`;
           const storyFullUrl = buildManagementUrl(storyEndpointPath);
           const storyResponse = await fetch(storyFullUrl, { headers: getManagementHeaders() });
-          const storyData = await handleApiResponse(storyResponse, storyFullUrl);
+          const { data: storyData } = await handleApiResponse(storyResponse, storyFullUrl);
           // Assuming storyData is { story: { content: { ... } } }
           if (storyData && storyData.story && storyData.story.content) {
             actualStoryContent = storyData.story.content;
@@ -791,7 +740,7 @@ export function registerStoryTools(server: McpServer) {
           attemptResult.requestUrl = fullUrl;
 
           const response = await fetch(fullUrl, { headers: getManagementHeaders() });
-          const data = await handleApiResponse(response, fullUrl); // handleApiResponse throws on !response.ok
+          const { data } = await handleApiResponse(response, fullUrl); // handleApiResponse throws on !response.ok
 
           attemptResult.status = response.status;
           attemptResult.responseData = {
@@ -922,7 +871,7 @@ export function registerStoryTools(server: McpServer) {
             headers: getManagementHeaders(),
           });
 
-          const data = await handleApiResponse(response, fullUrl); // Publish endpoint returns the published story object
+          const { data } = await handleApiResponse(response, fullUrl); // Publish endpoint returns the published story object
           results.push({ id, status: "success", data });
           successful_operations++;
         } catch (error) {
@@ -967,7 +916,7 @@ export function registerStoryTools(server: McpServer) {
             headers: getManagementHeaders(),
           });
 
-          await handleApiResponse(response, fullUrl); // delete doesn't typically return content, but handleApiResponse checks response.ok
+          await handleApiResponse(response, fullUrl);
           results.push({ id, status: "success" });
           successful_operations++;
         } catch (error) {
@@ -1034,7 +983,7 @@ export function registerStoryTools(server: McpServer) {
             body: JSON.stringify({ story: storyPayload }), // Storyblok expects { story: { ... } }
           });
 
-          const data = await handleApiResponse(response, fullUrl);
+          const { data } = await handleApiResponse(response, fullUrl);
           let published = false;
 
           if (publish) {
@@ -1108,7 +1057,7 @@ export function registerStoryTools(server: McpServer) {
             body: JSON.stringify(storyPayload),
           });
 
-          const data = await handleApiResponse(response, fullUrl); // data.story contains the created story
+          const { data } = await handleApiResponse(response, fullUrl); // data.story contains the created story
           results.push({ input: storyInput, id: data?.story?.id, slug: data?.story?.slug, status: "success", data });
           successful_operations++;
         } catch (error) {
@@ -1128,6 +1077,81 @@ export function registerStoryTools(server: McpServer) {
           }, null, 2)
         }]
       };
+    }
+  );
+
+  server.tool(
+    "fetch-stories-by-component",
+    "Fetches stories that use a specific component as their content type",
+    {
+        component_name: z.string().describe("The name of the component to filter by (case-sensitive)."),
+        content_status: z.enum(["draft", "published", "both"]).optional().describe("Fetch draft, published, or both versions."),
+        page: z.number().optional().describe("Page number for pagination."),
+        per_page: z.number().optional().describe("Number of stories per page.")
+    },
+    async ({ component_name, content_status, page, per_page }) => {
+        try {
+            const endpointPath = '/stories';
+            const urlParams = createPaginationParams(page, per_page);
+            addOptionalParams(urlParams, {
+                content_type: component_name,
+                version: content_status === "both" ? undefined : content_status
+            });
+
+            const fetchAndProcess = async (version?: "draft" | "published") => {
+                if (version) {
+                    urlParams.set('version', version);
+                }
+                const fullUrl = `${buildManagementUrl(endpointPath)}?${urlParams}`;
+                const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+                return handleApiResponse(response, fullUrl);
+            };
+
+            let stories: any[] = [];
+            let paginationInfo: any = {};
+            let responseMetadata: Record<string, any> = {};
+
+            if (content_status === "both") {
+                const [draftResponse, publishedResponse] = await Promise.all([
+                    fetchAndProcess("draft"),
+                    fetchAndProcess("published")
+                ]);
+                paginationInfo = draftResponse.pagination;
+                responseMetadata.pagination_note = "Pagination data is from the 'draft' version call.";
+
+                const draftStories = draftResponse.data.stories || [];
+                const publishedStories = publishedResponse.data.stories || [];
+                const storiesMap = new Map();
+                publishedStories.forEach((story: any) => storiesMap.set(story.id, story));
+                draftStories.forEach((story: any) => storiesMap.set(story.id, story));
+                stories = Array.from(storiesMap.values());
+            } else {
+                const { data, pagination } = await fetchAndProcess(content_status);
+                stories = data.stories || [];
+                paginationInfo = pagination;
+            }
+
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify({
+                        responseMetadata,
+                        pagination: paginationInfo,
+                        stories_count: stories.length,
+                        stories
+                    }, null, 2)
+                }]
+            };
+
+        } catch (error) {
+            return {
+                isError: true,
+                content: [{
+                    type: "text",
+                    text: `Error: ${error instanceof Error ? error.message : String(error)}`
+                }]
+            };
+        }
     }
   );
 }

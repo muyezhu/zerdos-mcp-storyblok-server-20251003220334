@@ -46,8 +46,9 @@ describe('list_tools Integration Test', () => {
     // Descriptions should match those manually provided in registerAllTools
     expect(textOutput).toContain('ping: Checks if the server is alive and responding.');
     expect(textOutput).toContain('list_tools: Lists all available tools with their names and descriptions.');
-    expect(textOutput).toContain('get_story: Retrieves a story by its ID.'); // Updated to match current placeholder in index.ts
-    expect(textOutput).toContain('create_story: Creates a new story.');
+    expect(textOutput).toContain('get-story: Gets a specific story by ID or slug');
+    expect(textOutput).toContain('create-story: Creates a new story in Storyblok');
+    expect(textOutput).toContain('search-content: Performs a deep search within the content of stories, with powerful filtering options.');
 
     // We can also check it doesn't contain something not expected if necessary
   });
@@ -71,9 +72,9 @@ describe('list_tools Integration Test', () => {
 
     // Check that entries are formatted correctly even if a description were empty (name:)
     // This implicitly tests the `tool.description ? ' ' + tool.description : ''` part
-    const lines = textOutput.split('\n').slice(1); // Skip "Available tools:"
+    const lines = textOutput.split('\n').slice(1).filter(line => line.trim() !== ''); // Skip "Available tools:" and empty lines
     for (const line of lines) {
-      expect(line).toMatch(/^[\w_]+:.*$/); // Matches "name: Possibly empty description"
+      expect(line.trim()).toMatch(/^[\w_-]+:.*$/); // Matches "tool-name: Possibly empty description"
     }
   });
 });

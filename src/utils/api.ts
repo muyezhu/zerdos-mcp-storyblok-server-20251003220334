@@ -1,10 +1,9 @@
 import { config, API_ENDPOINTS } from '../config/index';
 
 // Helper function to handle API responses
-export async function handleApiResponse(response: Response, endpoint: string) { // Added endpoint parameter
+export async function handleApiResponse(response: Response, endpoint: string) {
   if (!response.ok) {
     const errorText = await response.text();
-    // Attempt to parse errorText if it's JSON, otherwise use it as a string
     let errorDetails;
     try {
       errorDetails = JSON.parse(errorText);
@@ -23,23 +22,37 @@ export async function handleApiResponse(response: Response, endpoint: string) { 
       case 404:
         suggestedFix = "The requested resource was not found. Please check the endpoint and resource ID.";
         break;
-      // Add more cases as needed
     }
 
     const enhancedError = {
       error: `${response.status} ${response.statusText}`,
-      details: errorDetails, // This could be the parsed JSON or the raw text
+      details: errorDetails,
       context: {
         endpoint,
-        spaceId: config.spaceId, // Assuming config.spaceId is available
-        tokenPermissions: "unknown", // Placeholder
-        requiredPermissions: "unknown", // Placeholder
+        spaceId: config.spaceId,
+        tokenPermissions: "unknown",
+        requiredPermissions: "unknown",
         suggestedFix,
       }
     };
-    throw new Error(JSON.stringify(enhancedError)); // Throw the stringified JSON object
+    throw new Error(JSON.stringify(enhancedError));
   }
-  return response.json();
+
+  // Handle successful responses with no content, e.g., 204
+  if (response.status === 204) {
+    return { data: null, pagination: {} };
+  }
+
+  const data = await response.json();
+  const total = response.headers.get('total');
+  const perPage = response.headers.get('per-page');
+
+  const pagination = {
+    total: total ? parseInt(total, 10) : undefined,
+    perPage: perPage ? parseInt(perPage, 10) : undefined,
+  };
+
+  return { data, pagination };
 }
 
 // Helper function to create management API headers

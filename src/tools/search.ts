@@ -2,138 +2,137 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { 
   handleApiResponse, 
-  getContentHeaders, 
-  buildContentUrl,
+  getManagementHeaders, 
+  buildManagementUrl,
   createPaginationParams,
   addOptionalParams
 } from "../utils/api";
-import { config } from '../config/index';
-import type { SearchParams } from '../types/index';
 
 export function registerSearchTools(server: McpServer) {
-  // Search stories using Content Delivery API
   server.tool(
-    "search-stories",
-    "Search stories using the Content Delivery API with advanced filtering",
+    "search-content",
+    "Performs a deep search within the content of stories, with powerful filtering options.",
     {
-      starts_with: z.string().optional().describe("Filter by story slug starting with this value"),
-      by_uuids: z.string().optional().describe("Filter by comma-separated story UUIDs"),
-      by_slugs: z.string().optional().describe("Filter by comma-separated story slugs"),
-      excluding_slugs: z.string().optional().describe("Exclude stories with these comma-separated slugs"),
-      with_tag: z.string().optional().describe("Filter by tag"),
-      is_startpage: z.boolean().optional().describe("Filter for startpage stories"),
-      sort_by: z.string().optional().describe("Sort field (e.g., 'created_at:desc', 'name:asc')"),
-      search_term: z.string().optional().describe("Search term to filter stories"),
-      filter_query: z.record(z.unknown()).optional().describe("Advanced filter query object"),
-      page: z.number().optional().describe("Page number for pagination (default: 1)"),
-      per_page: z.number().optional().describe("Number of stories per page (default: 25, max: 100)"),
-      resolve_links: z.string().optional().describe("Resolve links ('story' or 'url')"),
-      resolve_relations: z.string().optional().describe("Comma-separated list of component fields to resolve")
+      query: z.string().describe("The text or value to search for within story content."),
+      content_types: z.array(z.string()).optional().describe("Array of content types (component names) to filter by."),
+      fields: z.array(z.string()).optional().describe("Specific content fields to search within (e.g., 'source_url', 'destination_url'). Searches all fields if not provided."),
+      content_status: z.enum(["draft", "published"]).optional().default("draft").describe("The content version to search in."),
+      deep_content_search: z.boolean().optional().default(false).describe("If true, recursively searches within nested components for the query."),
     },
-    async (searchParams: SearchParams) => {
+    async ({ query, content_types, fields, content_status, deep_content_search }) => {
       try {
-        const params = createPaginationParams(searchParams.page, searchParams.per_page);
+        const responseMessages = [];
+        const matchingStories = [];
+        let currentPage = 1;
+        const perPage = 100;
+        let totalStories = 0;
+        let fetchedAll = false;
+
+        const searchInValue = (value: any, searchTerm: string): boolean => {
+          if (typeof value === 'string') {
+            return value.includes(searchTerm);
+          }
+          if (typeof value === 'number' || typeof value === 'boolean') {
+            return String(value) === searchTerm;
+          }
+          return false;
+        };
+
+        const findInBody = (body: any, searchTerm: string, targetFields?: string[], deepSearch?: boolean): boolean => {
+          if (!body) return false;
+          if (Array.isArray(body)) {
+            return body.some(item => findInBody(item, searchTerm, targetFields, deepSearch));
+          }
+          if (typeof body === 'object' && body !== null) {
+            for (const key in body) {
+              if (body.hasOwnProperty(key)) {
+                const value = body[key];
+                if (targetFields && targetFields.length > 0) {
+                  if (targetFields.includes(key) && searchInValue(value, searchTerm)) {
+                    return true;
+                  }
+                } else {
+                  if (searchInValue(value, searchTerm)) {
+                    return true;
+                  }
+                }
+                if (deepSearch && (typeof value === 'object' || Array.isArray(value))) {
+                  if (findInBody(value, searchTerm, targetFields, deepSearch)) {
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+          return false;
+        };
         
-        // Add token and version
-        params.set('token', config.publicToken);
-        params.set('version', 'draft');
+        responseMessages.push(`Starting content search for '${query}' in '${content_status}' stories...`);
 
-        // Add optional parameters
-        addOptionalParams(params, {
-          starts_with: searchParams.starts_with,
-          by_uuids: searchParams.by_uuids,
-          by_slugs: searchParams.by_slugs,
-          excluding_slugs: searchParams.excluding_slugs,
-          with_tag: searchParams.with_tag,
-          is_startpage: searchParams.is_startpage,
-          sort_by: searchParams.sort_by,
-          search_term: searchParams.search_term,
-          resolve_links: searchParams.resolve_links,
-          resolve_relations: searchParams.resolve_relations
-        });
-
-        // Handle filter_query object
-        if (searchParams.filter_query) {
-          Object.entries(searchParams.filter_query).forEach(([key, value]) => {
-            params.append(`filter_query[${key}]`, String(value));
+        while (!fetchedAll) {
+          const endpointPath = '/stories';
+          const urlParams = createPaginationParams(currentPage, perPage);
+          addOptionalParams(urlParams, {
+            version: content_status,
+            with_content: 1,
+            ...(content_types && content_types.length > 0 && { content_type: content_types.join(',') })
           });
+
+          const fullUrl = `${buildManagementUrl(endpointPath)}?${urlParams}`;
+          const response = await fetch(fullUrl, { headers: getManagementHeaders() });
+          const { data, pagination } = await handleApiResponse(response, fullUrl);
+
+          const stories = data.stories || [];
+          if (currentPage === 1) {
+            totalStories = (pagination as { total?: number }).total || 0;
+            if (totalStories > 500) {
+              responseMessages.push(`Warning: The space contains ${totalStories} stories. This operation may be slow.`);
+            }
+          }
+
+          for (const story of stories) {
+            if (story.content && findInBody(story.content, query, fields, deep_content_search)) {
+              matchingStories.push({
+                id: story.id,
+                name: story.name,
+                slug: story.full_slug,
+                content_type: story.content.component
+              });
+            }
+          }
+          
+          if (totalStories > 0) {
+            if ((currentPage * perPage) >= totalStories) {
+              fetchedAll = true;
+            }
+          } else {
+            if (stories.length < perPage) {
+              fetchedAll = true;
+            }
+          }
+          currentPage++;
         }
+        
+        responseMessages.push(`Search complete. Found ${matchingStories.length} matching stories.`);
 
-        const url = `${buildContentUrl('/stories')}?${params}`;
-        const response = await fetch(
-          url,
-          { headers: getContentHeaders() }
-        );
-
-        const data = await handleApiResponse(response, url);
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(data, null, 2)
-            }
-          ]
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              messages: responseMessages,
+              matches_found: matchingStories.length,
+              stories: matchingStories
+            }, null, 2)
+          }]
         };
+
       } catch (error) {
         return {
           isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : String(error)}`
-            }
-          ]
-        };
-      }
-    }
-  );
-
-  // Get story by slug using Content Delivery API
-  server.tool(
-    "get-story-by-slug",
-    "Gets a story by its slug using the Content Delivery API",
-    {
-      slug: z.string().describe("Story slug (full path)"),
-      resolve_links: z.string().optional().describe("Resolve links ('story' or 'url')"),
-      resolve_relations: z.string().optional().describe("Comma-separated list of component fields to resolve"),
-      version: z.enum(['draft', 'published']).optional().describe("Content version (default: draft)")
-    },
-    async ({ slug, resolve_links, resolve_relations, version = 'draft' }) => {
-      try {
-        const params = new URLSearchParams({
-          token: config.publicToken,
-          version
-        });
-
-        addOptionalParams(params, {
-          resolve_links,
-          resolve_relations
-        });
-
-        const url = `${buildContentUrl(`/stories/${slug}`)}?${params}`;
-        const response = await fetch(
-          url,
-          { headers: getContentHeaders() }
-        );
-
-        const data = await handleApiResponse(response, url);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(data, null, 2)
-            }
-          ]
-        };
-      } catch (error) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Error: ${error instanceof Error ? error.message : String(error)}`
-            }
-          ]
+          content: [{
+            type: "text",
+            text: `Error: ${error instanceof Error ? error.message : String(error)}`
+          }]
         };
       }
     }

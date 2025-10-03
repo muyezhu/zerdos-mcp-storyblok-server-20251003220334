@@ -69,7 +69,14 @@ describe('Story Tools Integration Tests', () => {
         ok: true,
         status: 200,
         json: async () => mockStoryData,
-        text: async () => JSON.stringify(mockStoryData)
+        text: async () => JSON.stringify(mockStoryData),
+        headers: {
+          get: (header: string) => {
+            if (header === 'total') return '1';
+            if (header === 'per-page') return '25';
+            return null;
+          }
+        }
       });
 
       const result = await getStoryHandler({ id: mockStoryId });
