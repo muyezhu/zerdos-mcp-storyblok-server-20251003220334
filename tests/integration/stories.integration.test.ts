@@ -69,7 +69,14 @@ describe('Story Tools Integration Tests', () => {
         ok: true,
         status: 200,
         json: async () => mockStoryData,
-        text: async () => JSON.stringify(mockStoryData)
+        text: async () => JSON.stringify(mockStoryData),
+        headers: {
+          get: (header: string) => {
+            if (header === 'total') return '1';
+            if (header === 'per-page') return '25';
+            return null;
+          }
+        }
       });
 
       const result = await getStoryHandler({ id: mockStoryId });
@@ -132,6 +139,185 @@ describe('Story Tools Integration Tests', () => {
         expect(global.fetch).toHaveBeenCalledTimes(1);
         expect(result.isError).toBe(true);
         expect(result.content[0].text).toBe(`Error: ${networkError.message}`); // Direct error message
+    });
+  });
+
+  describe('fetch-stories tool', () => {
+    let fetchStoriesHandler: (args: { fields?: string[], summary_mode?: boolean }) => Promise<any>;
+
+    beforeEach(() => {
+      const toolSpy = jest.spyOn(server, 'tool');
+      registerStoryTools(server); // Register all story tools
+
+      const fetchStoriesCall = toolSpy.mock.calls.find(call => call[0] === 'fetch-stories');
+      if (!fetchStoriesCall || typeof fetchStoriesCall[3] !== 'function') {
+        throw new Error('fetch-stories handler was not registered correctly or not found by spy.');
+      }
+      fetchStoriesHandler = fetchStoriesCall[3];
+      toolSpy.mockRestore();
+    });
+
+    it('should fetch and return stories successfully', async () => {
+      const mockStoriesData = {
+        stories: [
+            {
+            id: 1,
+            name: 'Test Story 1',
+            slug: 'test-story-1',
+            version: 'published',
+            content: { component: 'page', body: 'Hello world 1. test' }
+            },
+            {
+            id: 2,
+            name: 'Test Story 2',
+            slug: 'test-story-2',
+            version: 'published',
+            content: { component: 'other', body: 'Hello world 2 test' }
+            },
+            {
+            id: 3,
+            name: 'Test Story 3',
+            slug: 'test-story-3',
+            version: 'published',
+            content: { component: 'page', body: 'Hello world 3' }
+            }
+        ]
+      };
+
+      (global.fetch as jest.Mock).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => mockStoriesData,
+        text: async () => JSON.stringify(mockStoriesData),
+        headers: {
+          get: (header: string) => {
+            if (header === 'total') return '1';
+            if (header === 'per-page') return '25';
+            return null;
+          }
+        }
+      });
+
+      const result = await fetchStoriesHandler({});
+
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      const expectedUrl = `${mockedApiEndpoints.MANAGEMENT}/spaces/${mockedConfig.spaceId}/stories?page=1&per_page=25`;
+      expect((global.fetch as jest.Mock).mock.calls[0][0]).toBe(expectedUrl);
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content).toBeDefined();
+      expect(result.content[0].type).toBe('text');
+      expect(JSON.parse(result.content[0].text).stories_count).toEqual(3);
+      expect(JSON.parse(result.content[0].text).stories[0].content.body).toEqual('Hello world 1. test');
+    });
+
+    it('should handle summary mode', async () => {
+      const mockStoriesData = {
+        stories: [
+            {
+            id: 1,
+            name: 'Test Story 1',
+            slug: 'test-story-1',
+            version: 'published',
+            content: { component: 'page', body: 'Hello world 1. test' }
+            },
+            {
+            id: 2,
+            name: 'Test Story 2',
+            slug: 'test-story-2',
+            version: 'published',
+            content: { component: 'other', body: 'Hello world 2 test' }
+            },
+            {
+            id: 3,
+            name: 'Test Story 3',
+            slug: 'test-story-3',
+            version: 'published',
+            content: { component: 'page', body: 'Hello world 3' }
+            }
+        ]
+      };
+
+      (global.fetch as jest.Mock).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => mockStoriesData,
+        text: async () => JSON.stringify(mockStoriesData),
+        headers: {
+          get: (header: string) => {
+            if (header === 'total') return '1';
+            if (header === 'per-page') return '25';
+            return null;
+          }
+        }
+      });
+
+      const result = await fetchStoriesHandler({ summary_mode: true });
+
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      const expectedUrl = `${mockedApiEndpoints.MANAGEMENT}/spaces/${mockedConfig.spaceId}/stories?page=1&per_page=25`;
+      expect((global.fetch as jest.Mock).mock.calls[0][0]).toBe(expectedUrl);
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content).toBeDefined();
+      expect(result.content[0].type).toBe('text');
+      expect(JSON.parse(result.content[0].text).stories_count).toEqual(3);
+      expect(JSON.parse(result.content[0].text).stories[0].content).toBeUndefined();
+    });
+
+    it('should handle fields parameter', async () => {
+      const mockStoriesData = {
+        stories: [
+            {
+            id: 1,
+            name: 'Test Story 1',
+            slug: 'test-story-1',
+            version: 'published',
+            content: { component: 'page', body: 'Hello world 1. test' }
+            },
+            {
+            id: 2,
+            name: 'Test Story 2',
+            slug: 'test-story-2',
+            version: 'published',
+            content: { component: 'other', body: 'Hello world 2 test' }
+            },
+            {
+            id: 3,
+            name: 'Test Story 3',
+            slug: 'test-story-3',
+            version: 'published',
+            content: { component: 'page', body: 'Hello world 3' }
+            }
+        ]
+      };
+
+      (global.fetch as jest.Mock).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => mockStoriesData,
+        text: async () => JSON.stringify(mockStoriesData),
+        headers: {
+          get: (header: string) => {
+            if (header === 'total') return '1';
+            if (header === 'per-page') return '25';
+            return null;
+          }
+        }
+      });
+
+      const result = await fetchStoriesHandler({ fields: ['id'] });
+
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      const expectedUrl = `${mockedApiEndpoints.MANAGEMENT}/spaces/${mockedConfig.spaceId}/stories?page=1&per_page=25`;
+      expect((global.fetch as jest.Mock).mock.calls[0][0]).toBe(expectedUrl);
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content).toBeDefined();
+      expect(result.content[0].type).toBe('text');
+      expect(JSON.parse(result.content[0].text).stories_count).toEqual(3);
+      expect(JSON.parse(result.content[0].text).stories[0].name).toBeUndefined();
+      expect(JSON.parse(result.content[0].text).stories[0].id).toEqual(1);
     });
   });
 });

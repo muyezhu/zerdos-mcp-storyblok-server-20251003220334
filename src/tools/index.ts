@@ -17,60 +17,45 @@ import { registerMetaTools, ToolInfo } from './meta'; // Import ToolInfo
 export function registerAllTools(server: McpServer) {
   const registeredToolsInfo: ToolInfo[] = [];
 
-  // Manually gather tool info.
-  // For ping tool
-  registeredToolsInfo.push({ name: 'ping', description: 'Checks if the server is alive and responding.' });
-  registerPingTool(server);
+  // Manually gather tool info for the 'list_tools' meta-tool.
   
-  // For list_tools itself - it's part of the meta tools.
-  // Its definition will be added to the list before calling registerMetaTools.
-  // The description for list_tools is defined in meta.ts, so we use that.
+  // System Tools
+  registeredToolsInfo.push({ name: 'ping', description: 'Checks if the server is alive and responding.' });
   const listToolsInfo: ToolInfo = { name: 'list_tools', description: 'Lists all available tools with their names and descriptions.' };
-  // Add it to the list so it can describe itself.
   registeredToolsInfo.push(listToolsInfo);
 
-  // Content management
+  // Story Tools
+  registeredToolsInfo.push({ name: 'fetch-stories', description: 'Fetches stories from Storyblok space with optional filtering and response shaping' });
+  registeredToolsInfo.push({ name: 'fetch-stories-by-component', description: 'Fetches stories that use a specific component as their content type' });
+  registeredToolsInfo.push({ name: 'get-story', description: 'Gets a specific story by ID or slug' });
+  registeredToolsInfo.push({ name: 'create-story', description: 'Creates a new story in Storyblok' });
+  registeredToolsInfo.push({ name: 'update-story', description: 'Updates an existing story in Storyblok' });
+  registeredToolsInfo.push({ name: 'delete-story', description: 'Deletes a story from Storyblok' });
+  registeredToolsInfo.push({ name: 'publish-story', description: 'Publishes a story in Storyblok' });
+  registeredToolsInfo.push({ name: 'unpublish-story', description: 'Unpublishes a story in Storyblok' });
+  registeredToolsInfo.push({ name: 'validate-story-content', description: "Validates a story's content against a component schema" });
+
+  // Component Tools
+  registeredToolsInfo.push({ name: 'fetch-components', description: 'Fetches components from Storyblok space, with optional filtering and response shaping.' });
+  registeredToolsInfo.push({ name: 'get-component', description: 'Gets a specific component by ID' });
+  registeredToolsInfo.push({ name: 'get-component-usage', description: "Finds all stories where a specific component is used, including as a nested component. WARNING: This can be slow on spaces with many stories." });
+
+  // Search Tools
+  registeredToolsInfo.push({ name: 'search-content', description: 'Performs a deep search within the content of stories, with powerful filtering options.' });
+
+  // Space Tools
+  registeredToolsInfo.push({ name: 'get_space_info', description: 'Retrieves information about the current space.' });
+
+  // Register all tool modules
+  registerPingTool(server);
   registerStoryTools(server);
-  // Assuming registerStoryTools registers 'get_story' and 'create_story'
-  // We need to manually add their info here.
-  registeredToolsInfo.push({ name: 'get_story', description: 'Retrieves a story by its ID.' }); // Placeholder description
-  registeredToolsInfo.push({ name: 'create_story', description: 'Creates a new story.' }); // Placeholder description
-  
-  registerTagTools(server);
-  // Assuming registerTagTools registers 'get_tag', 'list_tags'
-  registeredToolsInfo.push({ name: 'get_tag', description: 'Retrieves a tag by its ID.' }); // Placeholder
-  registeredToolsInfo.push({ name: 'list_tags', description: 'Lists all tags.' }); // Placeholder
-
-  // Publishing workflows
   registerReleaseTools(server);
-  // Assuming 'create_release', 'get_release'
-  registeredToolsInfo.push({ name: 'create_release', description: 'Creates a new release.' }); // Placeholder
-  registeredToolsInfo.push({ name: 'get_release', description: 'Retrieves a release by its ID.' }); // Placeholder
-  
-  // Media management
+  registerTagTools(server);
   registerAssetTools(server);
-  // Assuming 'upload_asset', 'get_asset'
-  registeredToolsInfo.push({ name: 'upload_asset', description: 'Uploads a new asset.' }); // Placeholder
-  registeredToolsInfo.push({ name: 'get_asset', description: 'Retrieves an asset by its ID.' }); // Placeholder
-  
-  // Schema management
   registerComponentTools(server);
-  // Assuming 'get_component_definition', 'list_component_definitions'
-  registeredToolsInfo.push({ name: 'get_component_definition', description: 'Retrieves a component definition.' }); // Placeholder
-  registeredToolsInfo.push({ name: 'list_component_definitions', description: 'Lists all component definitions.' }); // Placeholder
-  
-  // Content discovery
   registerSearchTools(server);
-  // Assuming 'search_content'
-  registeredToolsInfo.push({ name: 'search_content', description: 'Searches content across the platform.' }); // Placeholder
-  
-  // Space management
   registerSpaceTools(server);
-  // Assuming 'get_space', 'list_spaces'
-  registeredToolsInfo.push({ name: 'get_space', description: 'Retrieves a space by its ID.' }); // Placeholder
-  registeredToolsInfo.push({ name: 'list_spaces', description: 'Lists all spaces.' }); // Placeholder
-
+  
   // Register Meta Tools LAST, and pass the collected info
-  // This ensures list_tools itself and all previously registered tools are in the list.
   registerMetaTools(server, registeredToolsInfo);
 }
